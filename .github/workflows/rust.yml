@@ -1,0 +1,262 @@
+# ============================================================================
+# ThinTab - WORKFLOW DUY NHẤT (tên: thintab)
+#
+#  Pipeline (mỗi lần push / pull request):
+#    [1] test   (ubuntu)  : fmt + clippy + 42 bài test + render 4 ảnh golden UI
+#    [2] build  (windows) : build ThinTab.exe RELEASE tối ưu (LTO + strip)
+#    [3] smoke  (windows) : TẢI EXE VỀ CHẠY THẬT -> chụp ảnh màn hình máy ảo
+#                           -> đo CPU/RAM thật -> TỰ COMMIT ảnh về repo
+#    [4] release (tag v*) : đăng GitHub Release kèm exe
+#
+#  Kết quả: thư mục screenshots/ luôn có ảnh UI + ảnh desktop thật mới nhất,
+#  discord-icons/ là bộ icon RPC gửi kèm repo.
+# ============================================================================
+name: thintab
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # --------------------------------------------------------------------------
+  # [1] TEST: fmt + clippy + unit test + ảnh golden UI (ubuntu cho nhanh)
+  # --------------------------------------------------------------------------
+  test:
+    name: "Test (fmt + clippy + 42 bài + ảnh UI)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cài Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-test-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: rust-test-${{ runner.os }}-
+
+      - name: Định dạng code (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Phân tích tĩnh (clippy)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit test (Linux - logic thuần, gồm giao thức Discord RPC)
+        run: cargo test --workspace
+
+      - name: Kiểm tra biên dịch Windows (cross-check)
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --target x86_64-pc-windows-msvc
+
+      - name: Kiểm tra bộ icon Discord RPC
+        shell: bash
+        run: |
+          for f in thintab_cool thintab_normal thintab_warm thintab_hot victory_cat; do
+            ls discord-icons/${f}.* >/dev/null 2>&1 || { echo "[!] Thiếu discord-icons/${f}.png|jpg"; exit 1; }
+          done
+          echo "[+] Đủ 5 icon Discord RPC"
+
+      - name: Render ảnh golden UI
+        run: cargo run -q -p tt-core --bin tt-render -- screenshots
+
+      - name: Upload ảnh golden
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-ui
+          path: screenshots/*.png
+          retention-days: 30
+
+  # --------------------------------------------------------------------------
+  # [2] BUILD: file exe duy nhất, tối ưu kích thước + tốc độ
+  # --------------------------------------------------------------------------
+  build:
+    name: "Build ThinTab.exe (release)"
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cài Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-build-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: rust-build-${{ runner.os }}-
+
+      - name: Build release (LTO fat + strip + panic=abort)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Đổi tên exe
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/ThinTab.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe "dist/ThinTab.exe"
+          # thông tin build
+          $size = (Get-Item "dist/ThinTab.exe").Length
+          $hash = (Get-FileHash "dist/ThinTab.exe" -Algorithm SHA256).Hash
+          @"
+          {
+            "name": "ThinTab",
+            "version": "1.1.0",
+            "commit": "$env:GITHUB_SHA",
+            "date": "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+            "size_bytes": $size,
+            "size_mb": [math]::Round($size / 1MB, 2),
+            "sha256": "$hash",
+            "rustc": "$(rustc --version)"
+          }
+          "@ | Out-File "dist/build-info.json" -Encoding utf8
+          Write-Host "Kích thước exe: $([math]::Round($size / 1MB, 2)) MB"
+
+      - name: Upload artifact ThinTab.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThinTab-win64
+          path: |
+            dist/ThinTab.exe
+            dist/build-info.json
+          retention-days: 30
+
+  # --------------------------------------------------------------------------
+  # [3] SMOKE TEST + CHỤP ẢNH MÀN HÌNH: chạy exe thật, chụp desktop,
+  #     đo CPU/RAM, rồi COMMIT ẢNH VỀ REPO (screenshots/)
+  # --------------------------------------------------------------------------
+  smoke-screenshot:
+    name: "Chạy exe + chụp ảnh + commit về repo"
+    runs-on: windows-latest
+    needs: build
+    # chỉ commit ảnh khi push lên nhánh chính (PR chỉ upload artifact)
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tải exe từ job build
+        uses: actions/download-artifact@v4
+        with:
+          name: ThinTab-win64
+          path: dist
+
+      - name: Chạy ThinTab.exe + chụp ảnh màn hình + đo hiệu năng
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          Write-Host "[1] Tạo thư mục screenshots..."
+          New-Item -ItemType Directory -Force -Path screenshots | Out-Null
+
+          Write-Host "[2] Chạy --selftest: render ảnh UI từ chính file exe..."
+          $proc = Start-Process -FilePath "dist/ThinTab.exe" -ArgumentList "--selftest","screenshots" -Wait -PassThru -NoNewWindow
+          Write-Host "Selftest exit code: $($proc.ExitCode)"
+          Get-ChildItem screenshots | ForEach-Object { Write-Host "  [+] $($_.Name) ($($_.Length) bytes)" }
+
+          Write-Host "[3] Khởi động ThinTab.exe (chạy thật)..."
+          $proc = Start-Process -FilePath "dist/ThinTab.exe" -PassThru
+          Start-Sleep -Seconds 6
+
+          Write-Host "[4] Chụp ảnh màn hình máy ảo..."
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bmp.Save("screenshots/desktop-live.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose()
+          Write-Host "  [+] screenshots/desktop-live.png ($($bounds.Width)x$($bounds.Height))"
+
+          Write-Host "[5] Đo CPU / RAM của tiến trình ThinTab..."
+          $proc.Refresh()
+          $ws = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+          $cpu = $proc.TotalProcessorTime.TotalSeconds
+          $uptime = ((Get-Date) - $proc.StartTime).TotalSeconds
+          $cpuPct = if ($uptime -gt 0) { [math]::Round($cpu / $uptime * 100, 2) } else { 0 }
+          Write-Host "  RAM: $ws MB | CPU trung bình: $cpuPct% (trong $([math]::Round($uptime,1))s)"
+
+          # Ghi số liệu hiệu năng
+          $buildInfo = Get-Content "dist/build-info.json" -Raw | ConvertFrom-Json
+          @"
+          {
+            "exe_size_mb": $($buildInfo.size_mb),
+            "ram_mb": $ws,
+            "cpu_avg_pct": $cpuPct,
+            "uptime_s": [math]::Round($uptime, 1),
+            "commit": "$env:GITHUB_SHA",
+            "measured_at": "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+          }
+          "@ | Out-File "screenshots/perf-live.json" -Encoding utf8
+
+          Write-Host "[6] Dừng ThinTab..."
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ảnh chụp màn hình (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-live
+          path: screenshots/*
+          retention-days: 30
+
+      # ---------------------------------------------------------------------
+      # TỰ COMMIT ảnh + số liệu về repo -> README luôn hiển thị ảnh mới nhất
+      # ---------------------------------------------------------------------
+      - name: Commit ảnh về repo
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          git config user.name  "thin-bot"
+          git config user.email "actions@github.com"
+          git add screenshots/ 2>$null
+          if (git diff --cached --quiet) {
+            Write-Host "Không có ảnh mới để commit."
+          } else {
+            git commit -m "ci: cập nhật ảnh UI + ảnh màn hình + số liệu hiệu năng [skip ci]"
+            git push
+            Write-Host "Đã commit ảnh về repo."
+          }
+
+  # --------------------------------------------------------------------------
+  # [4] RELEASE: khi tag v* -> tạo GitHub Release kèm exe
+  # --------------------------------------------------------------------------
+  release:
+    name: "Publish Release"
+    runs-on: ubuntu-latest
+    needs: smoke-screenshot
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Tải exe
+        uses: actions/download-artifact@v4
+        with:
+          name: ThinTab-win64
+          path: dist
+
+      - name: Tạo GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ThinTab.exe
+            dist/build-info.json
+          generate_release_notes: true
