@@ -1,0 +1,63 @@
+[package]
+name = "tt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ThinTab - ứng dụng Windows: DeskBar + Dashboard + Visualizer trong 1 file exe siêu nhẹ"
+
+[[bin]]
+name = "ThinTab"
+path = "src/main.rs"
+
+[dependencies]
+tt-core = { path = "../tt-core" }
+
+# Bindings Win32 thuần Rust (không có code C) - chỉ dùng đúng feature cần thiết
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    # Discord RPC: named pipe + IO chồng lấn (overlapped)
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    # WMI: đọc nhiệt độ CPU
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_System_Rpc",
+]
+
+# WASAPI + SMTC (thông tin bài hát) + WMI nhiệt độ qua crate `windows` chính thức
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Ole",
+    "Win32_System_Wmi",
+    "Win32_System_Rpc",
+    "Media_Control",
+]
+
+[features]
+default = ["smtc"]
+smtc = []

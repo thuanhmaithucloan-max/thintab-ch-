@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/tt-core", "crates/tt-app"]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+
+# ============================================================================
+# Hồ sơ phát hành: tối ưu kích thước + tốc độ cho file exe siêu nhẹ
+#  - lto = "fat"            : liên kết toàn chương trình, loại code chết
+#  - codegen-units = 1      : tối ưu xuyên suốt crate
+#  - panic = "abort"        : bỏ unwind table, giảm size + nhanh hơn
+#  - strip = true           : bỏ symbol table
+# Kết quả: 1 file exe duy nhất ~2-4MB, RAM ~10-15MB (so với Electron ~300MB)
+# ============================================================================
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+debug = false
+
+# Phần test vẫn giữ đầy đủ kiểm tra
+[profile.test]
+opt-level = 1
