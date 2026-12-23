@@ -4,12 +4,13 @@
 #  Pipeline (mỗi lần push / pull request):
 #    [1] test   (ubuntu)  : fmt + clippy + 42 bài test + render 4 ảnh golden UI
 #    [2] build  (windows) : build ThinTab.exe RELEASE tối ưu (LTO + strip)
-#    [3] smoke  (windows) : TẢI EXE VỀ CHẠY THẬT -> chụp ảnh màn hình máy ảo
-#                           -> đo CPU/RAM thật -> TỰ COMMIT ảnh về repo
-#    [4] release (tag v*) : đăng GitHub Release kèm exe
-#
-#  Kết quả: thư mục screenshots/ luôn có ảnh UI + ảnh desktop thật mới nhất,
-#  discord-icons/ là bộ icon RPC gửi kèm repo.
+#    [3] smoke  (windows) : chạy exe 8 GIÂY -> KIỂM TRA CÒN SỐNG (chết là FAIL)
+#                           -> đo CPU/RAM -> chụp desktop (best-effort)
+#                           -> TỰ COMMIT ảnh + số liệu về repo
+#    [4] release: MẶC ĐỊNH BỊ SKIP trên push thường - chỉ chạy khi:
+#                           a) push tag v* (git tag v1.1.1 && git push --tags)
+#                           b) hoặc Actions -> ThinTab -> Run workflow
+#                              -> bật "Đăng GitHub Release..."
 # ============================================================================
 name: thintab
 
@@ -19,6 +20,17 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Đăng GitHub Release ngay cả khi chưa có tag v*"
+        required: false
+        type: boolean
+        default: false
+      tag_name:
+        description: "Tag cho Release khi bật force (vd: v1.1.1)"
+        required: false
+        type: string
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,10 +70,11 @@ jobs:
       - name: Unit test (Linux - logic thuần, gồm giao thức Discord RPC)
         run: cargo test --workspace
 
-      - name: Kiểm tra biên dịch Windows (cross-check)
+      - name: Kiểm tra biên dịch + linter Windows (cross-check)
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo check --target x86_64-pc-windows-msvc
+          rustup component add clippy
+          cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Kiểm tra bộ icon Discord RPC
         shell: bash
@@ -115,13 +128,15 @@ jobs:
           $exe = "target/x86_64-pc-windows-msvc/release/ThinTab.exe"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $exe "dist/ThinTab.exe"
+          # đọc version trực tiếp từ Cargo.toml (không hard-code)
+          $ver = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           # thông tin build
           $size = (Get-Item "dist/ThinTab.exe").Length
           $hash = (Get-FileHash "dist/ThinTab.exe" -Algorithm SHA256).Hash
           @"
           {
             "name": "ThinTab",
-            "version": "1.1.0",
+            "version": "$ver",
             "commit": "$env:GITHUB_SHA",
             "date": "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
             "size_bytes": $size,
@@ -130,7 +145,7 @@ jobs:
             "rustc": "$(rustc --version)"
           }
           "@ | Out-File "dist/build-info.json" -Encoding utf8
-          Write-Host "Kích thước exe: $([math]::Round($size / 1MB, 2)) MB"
+          Write-Host "Kích thước exe: $([math]::Round($size / 1MB, 2)) MB - version $ver"
 
       - name: Upload artifact ThinTab.exe
         uses: actions/upload-artifact@v4
@@ -161,55 +176,86 @@ jobs:
           name: ThinTab-win64
           path: dist
 
-      - name: Chạy ThinTab.exe + chụp ảnh màn hình + đo hiệu năng
+      - name: Chạy ThinTab.exe + đo hiệu năng + chụp ảnh
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
-          Write-Host "[1] Tạo thư mục screenshots..."
+          Write-Host "[1] Selftest: exe tự render ảnh golden UI..."
           New-Item -ItemType Directory -Force -Path screenshots | Out-Null
+          $st = Start-Process -FilePath "dist/ThinTab.exe" -ArgumentList "--selftest","screenshots" -Wait -PassThru -NoNewWindow
+          Write-Host "    selftest exit code: $($st.ExitCode)"
+          Get-ChildItem screenshots -Filter *.png | ForEach-Object { Write-Host "    [+] $($_.Name) ($($_.Length) bytes)" }
 
-          Write-Host "[2] Chạy --selftest: render ảnh UI từ chính file exe..."
-          $proc = Start-Process -FilePath "dist/ThinTab.exe" -ArgumentList "--selftest","screenshots" -Wait -PassThru -NoNewWindow
-          Write-Host "Selftest exit code: $($proc.ExitCode)"
-          Get-ChildItem screenshots | ForEach-Object { Write-Host "  [+] $($_.Name) ($($_.Length) bytes)" }
-
-          Write-Host "[3] Khởi động ThinTab.exe (chạy thật)..."
+          Write-Host "[2] Chạy thật ThinTab.exe trong 8 giây..."
           $proc = Start-Process -FilePath "dist/ThinTab.exe" -PassThru
-          Start-Sleep -Seconds 6
+          Start-Sleep -Seconds 8
+          if ($proc.HasExited) {
+            $life = [math]::Round(((Get-Date) - $proc.StartTime).TotalSeconds, 1)
+            Write-Host "::error::ThinTab.exe TỰ THOÁT sau $life giây (exit $($proc.ExitCode)) - APP CRASH!"
+            Write-Host "--- Sự kiện lỗi Application gần nhất (chẩn đoán) ---"
+            try {
+              Get-WinEvent -LogName Application -MaxEvents 20 |
+                Where-Object { $_.LevelDisplayName -eq "Error" -and $_.Message -match "ThinTab" } |
+                Select-Object -First 2 TimeCreated, Message | Format-List
+            } catch { Write-Host "    (không đọc được event log)" }
+            exit 1
+          }
+          Write-Host "    [+] ThinTab.exe còn sống sau 8 giây - không crash"
 
-          Write-Host "[4] Chụp ảnh màn hình máy ảo..."
-          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-          $bmp.Save("screenshots/desktop-live.png", [System.Drawing.Imaging.ImageFormat]::Png)
-          $g.Dispose(); $bmp.Dispose()
-          Write-Host "  [+] screenshots/desktop-live.png ($($bounds.Width)x$($bounds.Height))"
-
-          Write-Host "[5] Đo CPU / RAM của tiến trình ThinTab..."
+          Write-Host "[3] Đo CPU / RAM của tiến trình ThinTab..."
           $proc.Refresh()
           $ws = [math]::Round($proc.WorkingSet64 / 1MB, 1)
           $cpu = $proc.TotalProcessorTime.TotalSeconds
           $uptime = ((Get-Date) - $proc.StartTime).TotalSeconds
           $cpuPct = if ($uptime -gt 0) { [math]::Round($cpu / $uptime * 100, 2) } else { 0 }
-          Write-Host "  RAM: $ws MB | CPU trung bình: $cpuPct% (trong $([math]::Round($uptime,1))s)"
+          Write-Host "    RAM: $ws MB | CPU trung bình: $cpuPct% (trong $([math]::Round($uptime,1))s)"
 
-          # Ghi số liệu hiệu năng
+          Write-Host "[4] Chụp màn hình desktop (best-effort)..."
+          $shotOk = $false
+          try {
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $g.Dispose()
+            $bmp.Save("screenshots/desktop-live.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+            # ảnh gần như toàn đen/trắng -> runner không có desktop thật -> bỏ
+            $kb = [math]::Round((Get-Item "screenshots/desktop-live.png").Length / 1KB, 0)
+            if ($kb -lt 50) {
+              Remove-Item "screenshots/desktop-live.png" -ErrorAction SilentlyContinue
+              throw "ảnh trắng/toàn đen ($kb KB)"
+            }
+            $shotOk = $true
+            Write-Host "    [+] screenshots/desktop-live.png ($kb KB)"
+          } catch {
+            Write-Host "    [!] Không chụp được desktop: $($_.Exception.Message)"
+            Write-Host "        (Bình thường với runner GitHub - chạy session không tương tác."
+            Write-Host "         Ảnh golden UI ở bước [1] vẫn đầy đủ, đấy mới là ảnh chính.)"
+          }
+
+          Write-Host "[5] Dừng ThinTab..."
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
+          Write-Host "[6] Ghi số liệu hiệu năng..."
           $buildInfo = Get-Content "dist/build-info.json" -Raw | ConvertFrom-Json
           @"
           {
+            "version": "$($buildInfo.version)",
             "exe_size_mb": $($buildInfo.size_mb),
             "ram_mb": $ws,
             "cpu_avg_pct": $cpuPct,
             "uptime_s": [math]::Round($uptime, 1),
+            "alive_after_8s": true,
+            "desktop_screenshot": "$($shotOk.ToString().ToLower())",
+            "run_id": "$env:GITHUB_RUN_ID",
+            "run_number": "$env:GITHUB_RUN_NUMBER",
             "commit": "$env:GITHUB_SHA",
             "measured_at": "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
           }
           "@ | Out-File "screenshots/perf-live.json" -Encoding utf8
-
-          Write-Host "[6] Dừng ThinTab..."
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          Write-Host "    [+] screenshots/perf-live.json"
 
       - name: Upload ảnh chụp màn hình (artifact)
         uses: actions/upload-artifact@v4
@@ -220,6 +266,7 @@ jobs:
 
       # ---------------------------------------------------------------------
       # TỰ COMMIT ảnh + số liệu về repo -> README luôn hiển thị ảnh mới nhất
+      # (perf-live.json luôn đổi theo run -> mỗi lần CI chạy là có commit mới)
       # ---------------------------------------------------------------------
       - name: Commit ảnh về repo
         if: github.event_name == 'push'
@@ -227,23 +274,36 @@ jobs:
         run: |
           git config user.name  "thin-bot"
           git config user.email "actions@github.com"
-          git add screenshots/ 2>$null
-          if (git diff --cached --quiet) {
-            Write-Host "Không có ảnh mới để commit."
+          git add screenshots/
+          git diff --cached --quiet
+          $hasChanges = ($LASTEXITCODE -ne 0)
+          if (-not $hasChanges) {
+            Write-Host "Không có ảnh/số liệu mới để commit."
           } else {
-            git commit -m "ci: cập nhật ảnh UI + ảnh màn hình + số liệu hiệu năng [skip ci]"
+            git commit -m "ci: cập nhật ảnh UI + số liệu hiệu năng (run #$env:GITHUB_RUN_NUMBER) [skip ci]"
             git push
+            if ($LASTEXITCODE -ne 0) {
+              # có commit mới hơn từ xa -> rebase rồi push lại
+              Write-Host "[!] push bị từ chối -> pull --rebase rồi push lại..."
+              git -c rebase.autoStash=true pull --rebase origin $env:GITHUB_REF_NAME
+              git push
+            }
             Write-Host "Đã commit ảnh về repo."
           }
 
   # --------------------------------------------------------------------------
-  # [4] RELEASE: khi tag v* -> tạo GitHub Release kèm exe
+  # [4] RELEASE - CHỈ CHẠY KHI:
+  #     a) push tag v*  (mặc định), HOẶC
+  #     b) chạy tay: Actions -> ThinTab -> Run workflow -> bật force_release
+  #     Trên push thường job này hiện "skipped" là BÌNH THƯỜNG, không phải lỗi.
   # --------------------------------------------------------------------------
   release:
     name: "Publish Release"
     runs-on: ubuntu-latest
     needs: smoke-screenshot
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.force_release)
     permissions:
       contents: write
     steps:
@@ -256,6 +316,7 @@ jobs:
       - name: Tạo GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
           files: |
             dist/ThinTab.exe
             dist/build-info.json
