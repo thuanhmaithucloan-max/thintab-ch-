@@ -1,0 +1,8 @@
+{
+  "exe_size_mb": ,
+  "ram_mb": 0,
+  "cpu_avg_pct": 0.69,
+  "uptime_s": [math]::Round(6.834981, 1),
+  "commit": "c874434fe10429f4ebb9b84398aaebd149bf6156",
+  "measured_at": "2026-12-23 15:31:48"
+}
