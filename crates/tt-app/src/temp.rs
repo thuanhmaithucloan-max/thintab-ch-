@@ -64,7 +64,7 @@ impl TempReader {
     /// Đọc nhiệt độ CPU (°C). None = không đo được lần này.
     pub fn read_cpu_temp(&mut self) -> Option<f32> {
         self.calls += 1;
-        if self.calls % REPROBE_EVERY == 0 {
+        if self.calls.is_multiple_of(REPROBE_EVERY) {
             self.fails = [0; N_SRC]; // đánh thức các nguồn đang nghỉ
         }
         for k in 0..N_SRC {

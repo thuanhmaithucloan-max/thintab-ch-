@@ -122,8 +122,10 @@ fn run_app() {
     );
 
     // ---- cửa sổ + vòng lặp sự kiện ----
+    // Wnd nằm trên heap (Box); WndProc tìm lại qua GWLP_USERDATA (chuẩn Win32)
     let mut wnd = Wnd::create(state, shared, ring, running, cfg_path);
-    window::message_loop(&mut wnd);
+    window::message_loop(wnd.as_mut());
+    drop(wnd); // drop sau khi message_loop đã DestroyWindow hết tin nhắn
 
     unsafe {
         windows_sys::Win32::System::Com::CoUninitialize();

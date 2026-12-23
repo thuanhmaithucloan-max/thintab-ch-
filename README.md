@@ -180,10 +180,31 @@ tự động:
 
 1. **Test** (ubuntu): rustfmt + clippy + 42 bài test + cross-check biên dịch Windows + render 4 ảnh golden UI + kiểm tra đủ 5 icon Discord
 2. **Build** (windows): build ThinTab.exe release tối ưu, xuất artifact + `build-info.json`
-3. **Smoke test** (windows): **tải exe về chạy thật 6 giây → chụp ảnh màn hình desktop → đo CPU/RAM thật → tự commit** ảnh + số liệu về repo (`screenshots/`, kèm `[skip ci]` để không chạy lặp)
-4. **Release** (khi tag `v*`): đăng GitHub Release kèm exe
+3. **Smoke test** (windows): chạy exe thật **8 giây và KIỂM TRA CÒN SỐNG (exe chết = job FAIL ngay)** → đo CPU/RAM thật → chụp desktop (best-effort) → **tự commit** ảnh + `perf-live.json` về repo (kèm `[skip ci]`)
+4. **Release**: đăng GitHub Release kèm exe — xem điều kiện bên dưới
 
 Xem hành động: tab **Actions** của repo.
+
+### ❓ Job Release bị "skipped"?
+
+**Đây là chủ ý, không phải lỗi.** Job Release chỉ chạy khi có **tag `v*`**:
+
+```bash
+git tag v1.1.1
+git push origin v1.1.1     # -> workflow chạy lại từ đầu + job Release chạy
+```
+
+Hoặc chạy tay không cần tag: **Actions → ThinTab → Run workflow → bật "Đăng GitHub Release..." → Run**.
+
+### ❓ Ảnh trong screenshots/ không thấy đổi?
+
+- 4 ảnh `thintab-*.png` là **ảnh golden UI** — deterministic, chỉ đổi khi UI/code đổi. Nếu không đổi tức là UI giữ nguyên đúng thiết kế.
+- `desktop-live.png`: runner GitHub chạy **session không tương tác** (không có desktop thật) nên nhiều khi không chụp được — workflow tự bỏ qua, ghi nhận trong `perf-live.json` (`"desktop_screenshot": false`).
+- `perf-live.json` **luôn được cập nhật mỗi lần CI chạy** (kèm `run_number`, RAM, CPU) — file này là bằng chứng workflow đã chạy và commit về repo.
+
+## Lịch sử sửa lỗi
+
+- **v1.1.1** — fix bug chết máy thật: v1.1.0 để `Wnd` trên stack của `Wnd::create()` kèm con trỏ tĩnh toàn cục — hàm trả về là con trỏ chết ngay, WndProc deref rác → app tự thoát sau ~0.5s. Giờ làm đúng chuẩn Win32 như bản gốc C++ (board.cpp/stage.cpp): `Wnd` cấp phát heap (Box), con trỏ truyền qua `lpParam` của `CreateWindowExW`, lưu vào `GWLP_USERDATA` lúc `WM_NCCREATE`, WndProc đọc lại mỗi tin nhắn — không còn biến toàn cục. CI: thêm bước kiểm tra "exe còn sống sau 8 giây" (trước đây exe chết vẫn hiện xanh), clippy chạy cả target Windows (bắt thêm 7 lỗi), chụp desktop chống ảnh trắng, job Release chạy được bằng tay qua `workflow_dispatch`.
 
 ## Giấy phép & ghi nguồn
 

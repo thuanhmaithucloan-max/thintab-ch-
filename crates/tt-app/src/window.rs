@@ -67,12 +67,22 @@ pub struct Wnd {
     tray_added: bool,
 }
 
-static mut S_WND: Option<*mut Wnd> = None;
-
-/// Con trỏ toàn cục cho WndProc (an toàn: 1 cửa sổ, 1 luồng UI)
-#[allow(static_mut_refs)]
-fn wnd_ptr() -> Option<&'static mut Wnd> {
-    unsafe { S_WND.map(|p| &mut *p) }
+/// Lấy Wnd gắn với cửa sổ — đúng chuẩn Win32 như bản gốc C++ ThinTab
+/// (board.cpp / stage.cpp / drawer.cpp đều dùng GWLP_USERDATA):
+/// con trỏ Wnd (heap) được truyền qua lpParam của CreateWindowExW,
+/// lưu vào GWLP_USERDATA lúc WM_NCCREATE, WndProc đọc ra mỗi tin nhắn.
+/// Không có biến toàn cục -> không bao giờ có con trỏ chết.
+///
+/// An toàn: Wnd được Box trước khi tạo cửa sổ, các tin nhắn phát sinh
+/// trong lúc tạo (WM_NCCREATE/WM_CREATE...) chỉ dùng hwnd tham số.
+unsafe fn wnd_ptr(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<&'static mut Wnd> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Wnd;
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *p })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,13 +207,19 @@ pub fn set_autostart(on: bool) -> bool {
 // ---------------------------------------------------------------------------
 
 impl Wnd {
+    /// Tạo cửa sổ + trả về Wnd nằm trên HEAP (Box).
+    /// Con trỏ Wnd được truyền qua lpParam của CreateWindowExW rồi lưu vào
+    /// GWLP_USERDATA lúc WM_NCCREATE — đúng chuẩn Win32 như bản gốc C++
+    /// (board.cpp / stage.cpp), không dùng biến toàn cục.
+    /// (v1.1.0 từng để Wnd trên stack + con trỏ tĩnh: hàm create() trả về là
+    /// con trỏ chết ngay -> WndProc deref rác -> app tự thoát sau ~0.5s.)
     pub fn create(
         state: Arc<Mutex<AppState>>,
         shared: Arc<Mutex<Shared>>,
         ring: Arc<tt_core::ringbuf::SpscRing>,
         running: Arc<AtomicBool>,
         cfg_path: std::path::PathBuf,
-    ) -> Wnd {
+    ) -> Box<Wnd> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, RegisterClassExW, RegisterWindowMessageW, SetWindowPos, HWND_TOPMOST,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WNDCLASSEXW, WS_EX_LAYERED,
@@ -230,7 +246,6 @@ impl Wnd {
             hIconSm: std::ptr::null_mut(),
         };
         unsafe { RegisterClassExW(&wc) };
-
         let (scale, bar_h) = {
             let st = state.lock().unwrap();
             let s = query_dpi_scale();
@@ -243,26 +258,12 @@ impl Wnd {
 
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let title: Vec<u16> = "ThinTab\0".encode_utf16().collect();
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP,
-                win_x,
-                win_y,
-                probe_w,
-                bar_h,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                module_handle(),
-                std::ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null(), "không tạo được cửa sổ ThinTab");
 
-        let mut wnd = Wnd {
-            hwnd,
+        // CẤP PHÁT HEAP TRƯỚC KHI TẠO CỬA SỔ (chuẩn bản gốc C++):
+        // con trỏ Wnd đi qua lpParam -> WM_NCCREATE lưu vào GWLP_USERDATA.
+        // hwnd để null, gán lại ngay sau CreateWindowExW trả về.
+        let mut wnd = Box::new(Wnd {
+            hwnd: std::ptr::null_mut(),
             state,
             shared,
             ring,
@@ -284,11 +285,26 @@ impl Wnd {
             win_offset_x: 0,
             taskbar_created_msg,
             tray_added: false,
-        };
+        });
 
-        unsafe {
-            S_WND = Some(&mut wnd as *mut Wnd);
-        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                win_x,
+                win_y,
+                probe_w,
+                bar_h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                module_handle(),
+                &mut *wnd as *mut Wnd as *const core::ffi::c_void, // lpParam -> GWLP_USERDATA
+            )
+        };
+        assert!(!hwnd.is_null(), "không tạo được cửa sổ ThinTab");
+        wnd.hwnd = hwnd;
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -595,7 +611,7 @@ impl Wnd {
 
 pub fn message_loop(wnd: &mut Wnd) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DestroyWindow, DispatchMessageW, GetMessageW, TranslateMessage, MSG,
     };
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -611,6 +627,9 @@ pub fn message_loop(wnd: &mut Wnd) {
             break;
         }
     }
+    // Hủy cửa sổ TRƯỚC khi Wnd (heap) bị drop: thông điệp phát sinh lúc hủy
+    // (WM_DESTROY...) vẫn đọc được Wnd còn sống qua S_WND.
+    unsafe { DestroyWindow(wnd.hwnd) };
 }
 
 // ---------------------------------------------------------------------------
@@ -626,13 +645,21 @@ unsafe extern "system" fn wnd_proc(
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetWindowRect, SendMessageW, HTCAPTION, HTCLIENT, WM_DESTROY,
-        WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE,
-        WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER,
+        DefWindowProcW, GetWindowRect, SendMessageW, SetWindowLongPtrW, CREATESTRUCTW,
+        GWLP_USERDATA, HTCAPTION, HTCLIENT, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER,
     };
+    // chuẩn Win32 (như bản gốc C++): lần đầu tiên nhận được WM_NCCREATE,
+    // lưu con trỏ Wnd (truyền qua lpParam) vào GWLP_USERDATA của cửa sổ
+    if msg == WM_NCCREATE {
+        let cs = lp as *const CREATESTRUCTW;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+        }
+    }
     match msg {
         WM_TIMER => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 match wp {
                     TIMER_FRAME => {
                         frame_tick(w);
@@ -652,7 +679,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             if wp == 1 {
-                if let Some(w) = wnd_ptr() {
+                if let Some(w) = wnd_ptr(hwnd) {
                     let mut st = w.state.lock().unwrap();
                     st.dash.open = !st.dash.open;
                     drop(st);
@@ -668,7 +695,7 @@ unsafe extern "system" fn wnd_proc(
             let x = ((lp as u32) >> 16) as i16 as i32;
             let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
             unsafe { ScreenToClient(hwnd, &mut pt) };
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 let interactive = {
                     let st = w.state.lock().unwrap();
                     st.regions.iter().any(|(r, rect)| {
@@ -682,7 +709,7 @@ unsafe extern "system" fn wnd_proc(
             HTCAPTION as windows_sys::Win32::Foundation::LRESULT
         }
         WM_MOUSEMOVE => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 let x = (lp as i16) as i32;
                 let y = ((lp as u32) >> 16) as i16 as i32;
                 if w.dragging_volume {
@@ -699,7 +726,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 let x = (lp as i16) as i32;
                 let y = ((lp as u32) >> 16) as i16 as i32;
                 let hit = {
@@ -734,7 +761,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 if w.dragging_volume {
                     w.dragging_volume = false;
                     unsafe {
@@ -747,13 +774,13 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_RBUTTONUP => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 w.show_menu();
             }
             0
         }
         WM_MOVE => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 let mut rc = Default::default();
                 unsafe { GetWindowRect(hwnd, &mut rc) };
                 w.win_y = rc.top;
@@ -764,21 +791,21 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
-            if let Some(w) = wnd_ptr() {
-                let dpi = (wp as u32 & 0xFFFF) as u32;
+            if let Some(w) = wnd_ptr(hwnd) {
+                let dpi = wp as u32 & 0xFFFF;
                 let mut st = w.state.lock().unwrap();
                 st.scale = dpi as f32 / 96.0;
             }
             0
         }
         WM_DESTROY => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 w.quit();
             }
             0
         }
         _ => {
-            if let Some(w) = wnd_ptr() {
+            if let Some(w) = wnd_ptr(hwnd) {
                 if msg == w.taskbar_created_msg {
                     w.tray_add(); // explorer khởi động lại
                     return 0;

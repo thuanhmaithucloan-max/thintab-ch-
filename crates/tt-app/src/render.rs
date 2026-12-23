@@ -312,10 +312,9 @@ pub fn golden_renders(out_dir: &str) -> Vec<(String, Vec<u8>)> {
         ("thintab-dashboard.png", Config::default(), true, true),
         (
             "thintab-wave.png",
-            {
-                let mut c = Config::default();
-                c.vis_mode = VisMode::Wave;
-                c
+            Config {
+                vis_mode: VisMode::Wave,
+                ..Config::default()
             },
             true,
             true,

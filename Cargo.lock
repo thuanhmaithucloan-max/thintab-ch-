@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "tt-app"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "tt-core",
  "windows",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "tt-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "fontdue",
  "windows-sys",

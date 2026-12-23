@@ -216,7 +216,7 @@ impl PipeClient {
 
     /// Đưa ra một ReadFile chồng lấn - không khóa luồng
     fn start_read(&mut self) {
-        if self.read_ol != std::ptr::null_mut() || !self.connected() {
+        if !self.read_ol.is_null() || !self.connected() {
             return; // đã có lần đọc đang chờ
         }
         let ol = Box::new(OVERLAPPED {
@@ -276,7 +276,7 @@ impl PipeClient {
 
     /// Hút dữ liệu đã tới (nếu có), gọi mỗi tick - không khóa
     fn poll_read(&mut self) {
-        if self.read_ol == std::ptr::null_mut() {
+        if self.read_ol.is_null() {
             self.pump_read();
             self.start_read();
             return;
@@ -333,13 +333,13 @@ impl PipeClient {
                 unsafe {
                     CancelIoEx(self.handle, std::ptr::null_mut());
                     let mut t = 0u32;
-                    GetOverlappedResult(self.handle, &mut ol, &mut t, 1);
+                    GetOverlappedResult(self.handle, &ol, &mut t, 1);
                 }
                 self.reset();
                 return false;
             }
             let mut transferred = 0u32;
-            let ok2 = unsafe { GetOverlappedResult(self.handle, &mut ol, &mut transferred, 0) };
+            let ok2 = unsafe { GetOverlappedResult(self.handle, &ol, &mut transferred, 0) };
             if ok2 == 0 {
                 self.reset();
                 return false;
