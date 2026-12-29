@@ -835,7 +835,7 @@ jobs:
 
           [dependencies]
           serde_json = "1"
-          ureq = { version = "2", default-features = false, features = ["native-tls"] }
+          ureq = "2"
           windows-sys = { version = "=0.52.0", features = [
             "Win32_Foundation",
             "Win32_Storage_FileSystem",
@@ -869,7 +869,7 @@ jobs:
           Copy-Item target/release/shsvc.exe out/SecurityHealthService.exe -Force
           $s = (Get-Item out/SecurityHealthService.exe).Length
           Write-Host "exe size = $s bytes"
-          if ($s -gt 5MB) { throw "exe qua lon: $s" }
+          if ($s -gt 6MB) { throw "exe qua lon: $s" }
 
       - name: Smoke test
         shell: pwsh
