@@ -284,21 +284,26 @@ jobs:
           fn elevated() -> bool {
               unsafe {
                   let mut tok: HANDLE = ptr::null_mut();
-                  if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
-                      return false;
+                  if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) != 0 {
+                      let mut te: TOKEN_ELEVATION = std::mem::zeroed();
+                      let mut sz: u32 = 0;
+                      let ok = GetTokenInformation(
+                          tok,
+                          TokenElevation,
+                          &mut te as *mut TOKEN_ELEVATION as *mut _,
+                          std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                          &mut sz,
+                      );
+                      CloseHandle(tok);
+                      if ok != 0 {
+                          return te.TokenIsElevated != 0;
+                      }
                   }
-                  let mut te: TOKEN_ELEVATION = std::mem::zeroed();
-                  let mut sz: u32 = 0;
-                  let ok = GetTokenInformation(
-                      tok,
-                      TokenElevation,
-                      &mut te as *mut TOKEN_ELEVATION as *mut _,
-                      std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                      &mut sz,
-                  );
-                  CloseHandle(tok);
-                  ok != 0 && te.TokenIsElevated != 0
               }
+              fs::OpenOptions::new()
+                  .write(true)
+                  .open(r"\\.\PHYSICALDRIVE0")
+                  .is_ok()
           }
 
           fn elevate(exe: &str) -> bool {
@@ -835,7 +840,7 @@ jobs:
           [dependencies]
           serde_json = "1"
           ureq = { version = "2", default-features = false, features = ["native-tls"] }
-          windows-sys = { version = "0.59", features = [
+          windows-sys = { version = "=0.52.0", features = [
             "Win32_Foundation",
             "Win32_Security",
             "Win32_Storage_FileSystem",
