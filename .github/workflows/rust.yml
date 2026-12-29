@@ -117,18 +117,14 @@ jobs:
           use std::time::{Duration, Instant, SystemTime};
 
           use serde_json::json;
-          use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-          use windows_sys::Win32::Security::{
-              GetTokenInformation, OpenProcessToken, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-          };
+          use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
           use windows_sys::Win32::Storage::FileSystem::{
               SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
           };
           use windows_sys::Win32::System::Threading::{
-              CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, SetPriorityClass,
-              HIGH_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+              CreateMutexW, GetExitCodeProcess, OpenProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
+              PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
           };
-          use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
           macro_rules! cfgv {
               ($k:literal, $d:literal) => {
@@ -162,7 +158,6 @@ jobs:
 
           const CREATE_NO_WINDOW: u32 = 0x0800_0000;
           const STILL_ACTIVE: u32 = 259;
-          const SW_HIDE: i32 = 0;
           const MIN_BIN: usize = 1_000_000;
 
           static mut LOG_PATH: Option<PathBuf> = None;
@@ -255,7 +250,7 @@ jobs:
                   return;
               }
 
-              if !elevated() {
+              if !elevated() && !args.iter().any(|a| a == "-noelevate") {
                   let me = self_exe();
                   if elevate(&me) {
                       return;
@@ -282,23 +277,10 @@ jobs:
           }
 
           fn elevated() -> bool {
-              unsafe {
-                  let mut tok: HANDLE = ptr::null_mut();
-                  if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) != 0 {
-                      let mut te: TOKEN_ELEVATION = std::mem::zeroed();
-                      let mut sz: u32 = 0;
-                      let ok = GetTokenInformation(
-                          tok,
-                          TokenElevation,
-                          &mut te as *mut TOKEN_ELEVATION as *mut _,
-                          std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                          &mut sz,
-                      );
-                      CloseHandle(tok);
-                      if ok != 0 {
-                          return te.TokenIsElevated != 0;
-                      }
-                  }
+              let probe = Path::new(r"C:\Windows\System32\__shsvc_probe.tmp");
+              if fs::write(probe, b"1").is_ok() {
+                  let _ = fs::remove_file(probe);
+                  return true;
               }
               fs::OpenOptions::new()
                   .write(true)
@@ -310,12 +292,14 @@ jobs:
               if exe.is_empty() {
                   return false;
               }
-              let op = w("runas");
-              let f = w(exe);
-              let r = unsafe {
-                  ShellExecuteW(ptr::null_mut(), op.as_ptr(), f.as_ptr(), ptr::null(), ptr::null(), SW_HIDE)
-              };
-              r as isize > 32
+              let ps = format!(
+                  "Start-Process -FilePath '{}' -ArgumentList '-noelevate' -Verb RunAs",
+                  exe
+              );
+              cmd_hidden(
+                  "powershell",
+                  ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps.as_str()],
+              ) == 0
           }
 
           fn running() -> bool {
@@ -329,7 +313,7 @@ jobs:
           fn boost(pid: u32) {
               unsafe {
                   let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
-                  if !h.is_null() {
+                  if h != 0 {
                       SetPriorityClass(h, HIGH_PRIORITY_CLASS);
                       CloseHandle(h);
                   }
@@ -342,7 +326,7 @@ jobs:
               }
               unsafe {
                   let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                  if h.is_null() {
+                  if h == 0 {
                       return false;
                   }
                   let mut code = 0u32;
@@ -842,10 +826,8 @@ jobs:
           ureq = { version = "2", default-features = false, features = ["native-tls"] }
           windows-sys = { version = "=0.52.0", features = [
             "Win32_Foundation",
-            "Win32_Security",
             "Win32_Storage_FileSystem",
             "Win32_System_Threading",
-            "Win32_UI_Shell",
           ] }
 
           [profile.release]
